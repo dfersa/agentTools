@@ -109,6 +109,17 @@ public class TicketServiceImpl implements TicketService {
         LOGGER.info("工单删除成功, id={}", id);
     }
 
+    /** {@inheritDoc} */
+    @Override
+    public Ticket updateStatus(String id, TicketStatus status) {
+        Ticket ticket = getById(id);
+        ticket.setStatus(status);
+        ticket.setUpdatedAt(Instant.now());
+        Ticket saved = ticketRepository.save(ticket);
+        LOGGER.info("工单状态更新, id={}, status={}", id, status);
+        return saved;
+    }
+
     /**
      * 校验 bot 在白名单内(大小写不敏感).
      *

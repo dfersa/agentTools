@@ -3,122 +3,116 @@
 ## 1. 总览
 
 ```
-┌──────────────┐   REST /api/*    ┌─────────────────────────────┐
-│  Vue 3 前端   │ ───────────────▶ │  Spring Boot 后端 (8700)      │
-│  (5173 dev)  │ ◀─────────────── │                             │
-└──────┬───────┘   JSON 响应       │  Controller → Service ──┐   │
-       │                          │           ▲              │   │
-       │  WebSocket /ws/dispatch  │           │              ▼   │
-       │ ◀═══════════════════════ │  WsHandler ◀── StreamTailer │
-       │  实时 stdout/stderr/exit  │                          │   │
-       └──────────────────────────│  ProcessRunner ──────────┘   │
-                                  │        │                     │
-                                  │        ▼ spawn               │
-                                  │  hermes -p <bot> chat -q …  │
-                                  │        │                     │
-                                  │        ▼ 落盘                │
-                                  │  data/runs/<id>.log/.reply.md│
-                                  │  data/tickets.json          │
-                                  └─────────────────────────────┘
+                     REST /api/*(202 异步 + GET 轮询)
+┌────────┐  工单/派单  ┌──────────────────────────────────────────┐
+│ Hermes │ ──────────▶ │  Spring Boot 后端 (8700)                  │
+│  主bot  │ ◀────────── │                                          │
+└────────┘  整理后结果  │  Controller(RESTful) → Service → Store    │
+┌────────┐             │       │                    ▲              │
+│ Vue 前端│ ──────────▶ │       ▼                    │(JSON 文件)   │
+│ (下轮)  │             │  ConversationService ──────┤ conversations│
+└────────┘             │       ▲ 自动计时            │ .json        │
+                       │  DispatchService ──────────┤ runs.json    │
+                       │   ├─ ProcessRunner ─▶ hermes -p <bot> 子进程│
+                       │   └─ StreamTailer ─▶ console.log + 内存缓冲│
+                       │  WebLlmService ────────────┤ web-messages │
+                       │   └─ Channel SPI ─▶ Playwright+系统Chrome  │
+                       │        ├─ DeepSeekChannel(真实现)          │
+                       │        └─ qwen/doubao(占位,待补)           │
+                       └──────────────────────────────────────────┘
 ```
 
-数据流一句话：**工单落 JSON → 点派单 → 后端起子进程 → 流式 tail 进程输出 → 一份写 log 文件、一份经 WebSocket 推前端 → 进程退出 → 校验 reply.md → 状态置 done/failed → 历史可查**。
+三条主链路:
+- **派单**:Hermes `POST /api/runs`(202)→ 轮询 `GET /api/runs/{id}` 直到终态读 resultSummary
+- **网页模型**:Hermes `POST /api/webllm/channels/{id}/messages`(202)→ 轮询消息资源拿 reply
+- **对话计时**:两大模块在对话开始/结束时调 ConversationService 自动落盘,无需 Hermes 上报
 
 ## 2. 后端模块职责
 
 | 包 | 类 | 职责 | 备注 |
 |---|---|---|---|
-| `config` | `WebSocketConfig` | 注册 `/ws/dispatch` 端点 | 原生 WebSocket，不上 STOMP（杀鸡不用牛刀，面试也更好讲） |
-| `config` | `CorsConfig` | 开发期放行 5173 | 生产同源部署后不需要 |
-| `controller` | `TicketController` | 工单 CRUD | 薄，直接调 service |
-| `controller` | `DispatchController` | 派单 / 停止 | 触发 service |
-| `controller` | `RunController` | 历史 / log / reply 查询 | |
-| `controller` | `BotController` | 子 bot 清单 | MVP 静态列表即可 |
-| `service` | `TicketService` | 工单增删改查 + 状态流转 | |
-| `service` | `DispatchService` | **核心**：校验 → 起进程 → 跟踪 → 收尾 | 状态机见 §4 |
-| `service` | `RunHistoryService` | run 记录读写 | |
-| `service` | `BotRegistry` | bot 名 → 是否可派 | MVP：winbot/code 白名单 |
-| `dispatch` | `ProcessRunner` | `ProcessBuilder` 封装：起进程、UTF-8 读流、kill 树 | Windows kill 要 `destroyForcibly` + 处理子进程树 |
-| `dispatch` | `StreamTailer` | 把进程输出切成行 → 写 log + 推 WebSocket | 行缓冲，别按字节推 |
-| `ws` | `DispatchWebSocketHandler` | 维护 runId → 会话集合，广播事件 | 客户端断线不影响进程，重连后走 REST 补拉 |
-| `model` | `Ticket` / `RunRecord` / `BotInfo` | 纯数据类（record 或 POJO） | 见 §3 |
-| `store` | `Storage`（接口）/ `JsonFileStore` | 持久化抽象 | 迁 SQLite 时只换实现，controller/service 不动 |
+| `config` | `AppProperties` | 全部自定义配置(hermes.tools.*) | 嵌套 WebLlm/Channel |
+| `config` | `OpenApiConfig` | Swagger 文档信息 | /swagger-ui.html |
+| `config` | `WebConfig` | 开发期 CORS(5173) | |
+| `controller` | `TicketController` | 工单 CRUD(201/204) | 薄,直接调 service |
+| `controller` | `RunController` | run 资源:POST 创建(202)/PATCH 取消/GET 轮询与产物 | |
+| `controller` | `ConversationController` | 对话计时列表/详情/统计 | |
+| `controller` | `WebLlmController` | 渠道清单/发消息(202)/session 开关 | |
+| `controller` | `WebMessageController` | 消息轮询面 | |
+| `service` | `TicketService` | 工单 CRUD + 状态流转 | updateStatus 供派单联动 |
+| `service` | `DispatchService` | **派单状态机**:校验→起进程→跟踪→整理结果→联动 | 见 §4 |
+| `service` | `ConversationService` | 对话开始/结束计时、统计;启动时收尾遗留 ONGOING | |
+| `service` | `WebLlmService` | 渠道编排:每渠道单线程 worker、busy 校验、消息落盘 | 见 §5 |
+| `dispatch` | `ProcessRunner` | ProcessBuilder 参数数组直调 exe、UTF-8 读流、kill 树 | PYTHONUTF8=1 |
+| `dispatch` | `StreamTailer` | 按行读 stdout/stderr(UTF-8)→ ConsoleLog | 行缓冲 |
+| `dispatch` | `ConsoleLog` | 全量落 console.log + 内存环形缓冲(5000 行) | 读写线程安全 |
+| `webllm` | `Channel`(SPI) | 渠道接口:ask/openSession/closeSession | 新渠道=新实现类 |
+| `webllm` | `PlaywrightManager` | 单例 Playwright;系统 Chrome channel;profile 持久化 | 免下载内核 |
+| `webllm` | `DeepSeekChannel` | DeepSeek 网页:填输入框+回车→轮询回复稳定性 | 选择器集中常量 |
+| `model` | Ticket/RunRecord/Conversation/WebMessage | 领域实体 | enums 带 @JsonValue |
+| `store` | `AbstractJsonRepository` + 4 个子类 | 通用 JSON 仓储基类(锁+原子改名) | 迁 SQLite 只换实现 |
+| `common` | Result/ErrorCode/BizException/GlobalExceptionHandler | 统一响应与 REST 状态码映射 | |
 
-## 3. 数据模型
-
-```java
-// Ticket 工单
-record Ticket(
-  String id,          // UUID
-  String bot,         // winbot / code / ...（白名单校验）
-  String title,       // 短标题
-  String content,     // 自包含任务书正文
-  String status,      // pending | running | done | failed | cancelled
-  Instant createdAt,
-  Instant updatedAt
-)
-
-// RunRecord 一次执行
-record RunRecord(
-  String id,          // UUID
-  String ticketId,
-  String bot,
-  int pid,
-  String status,      // running | done | failed | cancelled
-  Instant startedAt,
-  Instant finishedAt, // nullable
-  Integer exitCode,   // nullable
-  String logPath,     // data/runs/<id>.log
-  String replyPath,   // data/runs/<id>.reply.md（子 bot 按工单要求写回）
-  String note         // 失败原因等
-)
-```
-
-## 4. 派单状态机（DispatchService 核心）
+## 3. 数据模型(落盘 JSON)
 
 ```
-            点派单（校验：bot 白名单 + 该 bot 无 running run）
-  pending ──────────────────────────────────────────────▶ running
+data/tickets.json       工单(bot/title/content/status/时间戳)
+data/runs.json          运行记录(status/exitCode/logPath/replyPath/resultSummary/note)
+data/runs/<runId>/      每次运行的工作目录:console.log + 子 bot 写的 reply.md
+data/conversations.json 对话计时(type/channel/status/startedAt/finishedAt/durationMs/refId)
+data/web-messages.json  网页消息(channelId/content/status/reply/error/durationMs)
+data/browser/<渠道>/profile/  Playwright 持久化登录态(不进 git)
+```
+
+## 4. 派单状态机(DispatchService)
+
+```
+      POST /api/runs(校验:白名单 + 工单非 running + 同 bot 串行)
+  PENDING ──────────────────────────────────────────────▶ RUNNING(工单同步置 RUNNING)
     ▲                                                        │
-    │                                                        │ 进程退出
-    │                                          ┌─────────────┴─────────────┐
-    │                                          ▼                           ▼
-    │                                     exit=0 且 reply 存在        其他情况
-    │                                          ▼                           ▼
-    │                                       done                      failed
-    │                                          ▲                           │
-    └────────────────── 重新派单（新 run，旧 run 留历史）◀───────────────────┘
-  运行中点"停止" → destroyForcibly → cancelled（reply 可有可无）
+    │                            ┌───────────────────────────┼───────────┐
+    │                       超时守护(240min)              进程退出        PATCH cancelled
+    │                            ▼                           ▼           ▼
+    │                       FAILED(强杀进程树)          exit=0 且 reply.md?
+    │                                                       ┌─────┴─────┐
+    │                                                    是 ▼        否 ▼
+    │                                                  DONE        FAILED
+    └───────────────── 重新派单(新 run,旧 run 留历史) ◀────────────────────┘
 ```
 
-收尾动作（无论哪个终态）：记录 exitCode/finishedAt → 写 runs.json → WebSocket 推 `exit` 事件 → 刷新工单状态。
+收尾统一 `finalizeRun`(CAS 幂等,超时/停止/退出三路并发只收尾一次):
+记录 exitCode/finishedAt → 整理 resultSummary(reply.md 全文,缺失取日志尾部 50 行)
+→ runs.json → 工单状态联动 → 对话计时 finish → 释放上下文。
 
-## 5. 进程管理要点（Windows）
+## 5. 网页渠道(Channel SPI)
 
-- `ProcessBuilder(List.of("hermes", "-p", bot, "chat", "-q", ticketContent, "-Q"))`
-- **stdout/stderr 各开一个 daemon 线程读**，`InputStreamReader(in, StandardCharsets.UTF_8)`
-- 停止：`process.destroyForcibly()`；Windows 上 hermes 可能带子进程，需要 `taskkill /PID <pid> /T /F` 兜底（`ProcessBuilder` 起 `cmd` 执行）
-- 工作目录：`data/runs/<id>/`（子 bot 的落盘文件自然归到这里附近）
-- 超时护栏：单 run 上限 4 小时，到点自动 stop + 标 failed（可配置）
+- **异步**:POST messages 立即返回(202);每渠道一个单线程 worker 同渠道串行执行 ask
+- **ask 流程**(DeepSeek):navigate → 等 `#chat-input`(10s 超时=未登录→LOGIN_REQUIRED)
+  → fill + Enter → 轮询最后一个回复块,连续 3 次文本不变视为生成完成
+- **登录态**:launchPersistentContext(profile 目录)复用系统 Chrome;先 `POST .../session`
+  打开可见浏览器人工登录一次,之后保持无头
+- **扩展**:实现 `Channel` 接口 + 注册 Bean + application.properties 加开关即可,qwen/豆包占位已就绪
 
-## 6. 前端结构
-
-| 文件 | 职责 |
-|---|---|
-| `views/TicketsView.vue` | 工单列表 + 新建/编辑（bot 下拉、标题、正文）+ 派单/停止按钮 |
-| `views/LiveView.vue` | 运行中任务卡片：状态徽章 + 输出流（自动滚底 + 暂停滚动） |
-| `views/HistoryView.vue` | run 历史表格，点开看完整 log（等宽字体）和 reply 报告 |
-| `views/BotsView.vue` | bot 清单 + 各自 running 状态（MVP 只读） |
-| `ws/index.js` | 单例 WebSocket：连接 `/ws/dispatch`，按 runId 分发事件，断线 3s 重连（指数退避，最多 30s） |
-| `components/OutputStream.vue` | 输出流渲染：按行追加，超过 5000 行裁头部（内存护栏） |
-| `api/index.js` | axios 实例，baseURL `/api`，统一拦截 `{code,msg,data}` |
-
-## 7. 关键设计决策（为什么这么选）
+## 6. 关键设计决策
 
 | 决策 | 理由 |
 |---|---|
-| 文件存储先行，不上 DB | MVP 单机单用户，JSON 够用且零运维；`Storage` 接口留好，迁 SQLite 是 1 天的活 |
-| 原生 WebSocket 而非 STOMP/SockJS | 需求只是"服务端→客户端推流"，STOMP 是协议层冗余；原生 API 面试讲得清 |
-| 断线走 REST 补拉，不做消息队列 | 进程输出全量落 log 文件，重连后 `GET /api/runs/{id}/log?from=offset` 补齐，简单可靠 |
-| 同一 bot 串行 | 两个同名 profile 会话并发会互相踩记忆/文件；MVP 直接禁，后面要并行再上 run 队列 |
-| 不引入 Lombok | 学习项目，显式写构造/getter，看懂字节码级别的东西 |
+| REST 轮询而非 WebSocket | Hermes 侧 await 轮询最通用(curl 都能调);WS 实时流留给前端轮 |
+| JSON 文件存储先行,不上 DB | MVP 单机单用户零运维;`AbstractJsonRepository` 抽象好,迁 SQLite 只换实现 |
+| 每 JSON 一把锁 + 临时文件原子改名 | 单进程内线程安全;进程中断不留半截文件 |
+| 同一 bot / 同一渠道串行 | 会话状态有顺序性,并发互相踩;拒绝并返回 409 而不是排队 |
+| 返回快照而非实体引用 | 异步收尾线程会改写实体,调用方拿到的是受理时刻独立副本 |
+| 进程参数数组直调 exe,不用 cmd /c | 免引号转义与中文编码地狱;PYTHONUTF8=1 兜 hermes 的 python 子进程 |
+| Playwright 用系统 Chrome(channel=chrome) | 免下载 130MB 内核;profile 目录持久化登录态 |
+| 对话自动计时而非 Hermes 上报 | HermesTools 是对话中转方,天然知道开始/结束时刻,零侵入 |
+
+## 7. 前端结构(下一轮实现,预留)
+
+| 文件 | 职责 |
+|---|---|
+| `views/TicketsView.vue` | 工单列表 + 新建/编辑 + 派单按钮(调 POST /api/runs) |
+| `views/LiveView.vue` | 运行卡片 + 输出流(轮询 log?fromLine= 追加) |
+| `views/HistoryView.vue` | run 历史 + log/reply 查看 |
+| `views/WebLlmView.vue` | 渠道清单 + 发消息/收回复 |
+| `views/ConversationsView.vue` | 对话耗时统计图表 |
+| `api/index.js` | axios 实例,统一拦截 `{code,msg,data}` |

@@ -28,8 +28,24 @@
     </scm>
     <properties>
         <java.version>17</java.version>
+        <!-- Playwright:浏览器自动化(网页端大模型渠道),channel 方式复用系统 Chrome,无需下载内核 -->
+        <playwright.version>1.52.0</playwright.version>
+        <!-- springdoc 3.x 兼容 Boot 4 + Jackson 3(2.x 只支持 Boot 3/Jackson 2) -->
+        <springdoc.version>3.2.0</springdoc.version>
     </properties>
     <dependencies>
+        <!-- 网页端大模型渠道:直接操纵浏览器发消息/收回复 -->
+        <dependency>
+            <groupId>com.microsoft.playwright</groupId>
+            <artifactId>playwright</artifactId>
+            <version>${playwright.version}</version>
+        </dependency>
+        <!-- Swagger UI:接口调试测试用,/swagger-ui.html -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+            <version>${springdoc.version}</version>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webmvc</artifactId>

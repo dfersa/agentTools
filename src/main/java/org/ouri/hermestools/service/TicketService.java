@@ -58,4 +58,13 @@ public interface TicketService {
      * @throws org.ouri.hermestools.common.exception.BizException RUNNING 状态禁止删除
      */
     void delete(String id);
+
+    /**
+     * 更新工单状态(内部联动:派单运行结束由 DispatchService 调用).
+     *
+     * @param id     工单主键
+     * @param status 目标状态
+     * @return 更新后的工单
+     */
+    Ticket updateStatus(String id, TicketStatus status);
 }

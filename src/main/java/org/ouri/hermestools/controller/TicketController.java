@@ -1,9 +1,11 @@
 package org.ouri.hermestools.controller;
 
+import java.net.URI;
 import java.util.List;
 
 import jakarta.validation.Valid;
 
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -56,14 +58,16 @@ public class TicketController {
     }
 
     /**
-     * 创建工单.
+     * 创建工单(REST:201 Created + Location 指向新资源).
      *
      * @param request 创建请求
      * @return 创建后的工单
      */
     @PostMapping
-    public Result<Ticket> create(@Valid @RequestBody TicketCreateRequest request) {
-        return Result.ok(ticketService.create(request));
+    public ResponseEntity<Result<Ticket>> create(@Valid @RequestBody TicketCreateRequest request) {
+        Ticket ticket = ticketService.create(request);
+        URI location = URI.create("/api/tickets/" + ticket.getId());
+        return ResponseEntity.created(location).body(Result.ok(ticket));
     }
 
     /**
@@ -91,15 +95,14 @@ public class TicketController {
     }
 
     /**
-     * 删除工单.
+     * 删除工单(REST:204 No Content).
      *
      * @param id 工单主键
-     * @return 空响应
      */
     @DeleteMapping("/{id}")
-    public Result<Void> delete(@PathVariable("id") String id) {
+    public ResponseEntity<Void> delete(@PathVariable("id") String id) {
         ticketService.delete(id);
-        return Result.ok();
+        return ResponseEntity.noContent().build();
     }
 
     /**
